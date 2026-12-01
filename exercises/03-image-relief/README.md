@@ -47,6 +47,48 @@ displacement map that only shows up in a render. You can bake it, section it,
    pillar (radius 25, height 300).
 3. Create these **outputs**: `mesh`, `heights`, `info`. Connect a Panel to `info`.
 
+## Meshes and SubDs
+`base` also takes **meshes** and **SubDs** (and with `mapping`, any Brep or solid).
+A mesh has no u/v directions, so the image is **projected** instead:
+
+![mesh preview](images/relief_mesh_preview.png)
+
+| `mapping` | What it does | Best for |
+|---|---|---|
+| `auto` (default) | surfaces: uv, meshes / SubDs: box | |
+| `uv` | along the surface's own u/v (surfaces only) | panels, lofts, pillars made as one surface |
+| `box` | projected from X, Y and Z, blended by which way the surface faces | any shape: blobs, solids, scans, boxes |
+| `cylinder` | wrapped around an axis (`axis` input, default vertical through the middle) | pillars, vases, columns |
+
+Add two inputs to the component for this: `mapping` (type hint **str**, a Panel
+with e.g. `box`) and `axis` (type hint **Line**, optional).
+
+What the script does to a mesh or SubD first:
+1. **SubD** → converted to a mesh at a density that fits `detail`.
+2. **Merges** copies of a vertex that sit on each side of a sharp edge.
+   Many meshes have these, and without merging the relief would tear open
+   along every crease.
+3. **Subdivides** coarse meshes evenly until the edges are about
+   `size / detail` long. Every triangle is split at its edge midpoints, so the
+   shape doesn't change. A 12-triangle box becomes ~200,000 triangles.
+4. Makes closed meshes face **outward** (inside-out meshes are fixed).
+5. **Rounds sharp edges** over about the relief depth (smoothed normals).
+   Otherwise the vertices on an edge move out diagonally and fold into a fin.
+
+Notes:
+- `tile_size` = 0 fits the image once across the object's largest size.
+- `fade` only works on surfaces. `thickness` makes open meshes into a slab
+  and is ignored for closed ones (they're already solid).
+- Box mapping blends between the projections where the surface faces
+  diagonally (45°): the pattern looks a little doubled there. Seamless images
+  hide that best. On a round pillar, `cylinder` gives a cleaner result.
+- Cylinder mapping pinches at the top and bottom of round shapes (the poles), like a globe.
+- A trimmed Brep (or a closed polysurface) in `auto` keeps the old behaviour:
+  untrimmed faces get uv, trimmed faces are skipped. Set `mapping` = `box`
+  to texture the whole object as one mesh.
+- If `base` holds nothing the script can use, `info` says so. Earlier
+  versions quietly showed the demo pillar instead.
+
 ## Pillar with a water texture
 1. Make the pillar: `Circle` → `Extrude` (no caps), or the **Cylinder**
    component. A capped cylinder works too: the trimmed caps are skipped and

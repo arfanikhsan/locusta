@@ -10,10 +10,18 @@ mesh, so you can bake it, 3D print it, mill it or use it as a facade panel.
 Example: a pillar with a water texture. Draw a cylinder (or connect nothing
 and get a default pillar), plug a picture of water into `image`, done.
 
-BASE: Surfaces, Breps and Extrusions. Each untrimmed face is textured on its
-own (a capped cylinder: the side gets the texture, the trimmed caps are
-skipped). Image left->right follows the surface u direction, bottom->top
-follows v. Use `swap` if the image runs the wrong way.
+BASE: Surfaces, Breps, Extrusions, Meshes and SubDs.
+  - Surfaces / Breps (mapping auto or uv): each untrimmed face is textured
+    along its own u/v directions (a capped cylinder: the side gets the
+    texture, the trimmed caps are skipped). Image left->right follows u,
+    bottom->top follows v. Use `swap` if the image runs the wrong way.
+  - Meshes and SubDs (and Breps with mapping box / cylinder): there are no
+    u/v directions, so the image is projected. BOX mapping projects it from
+    X, Y and Z and blends by which way the surface faces: works on any shape,
+    no seams. CYLINDER mapping wraps it around an axis: best for pillars and
+    vases. Coarse meshes are subdivided evenly (shape unchanged), copies of
+    a vertex on each side of a sharp edge are merged so the relief doesn't
+    tear, and sharp edges are rounded over about the relief depth.
 
 CLOSED SURFACES (pillar, tube): the image repeats a whole number of times
 around, and the mesh is welded at the seam. If the image's left and right
@@ -21,12 +29,17 @@ edges don't match, turn on `mirror` for a seamless pattern.
 
 INPUTS  (right-click each input -> set Access and Type hint)
     image       str           item   Path to a .png / .jpg / .bmp / .tif (File Path component)
-    base        GeometryBase  list   Surface / Brep / Extrusion   (default: pillar r=25, h=300)
+    base        GeometryBase  list   Surface / Brep / Extrusion / Mesh / SubD
+                                     (nothing connected: a demo pillar r=25, h=300)
+    mapping     str           item   auto (surfaces: uv, meshes/SubDs: box) / uv / box / cylinder
+    axis        Line          item   Cylinder mapping axis (default: vertical through the middle)
     depth       float         item   Relief depth for pure white in model units. Negative
                                      carves into the surface   (default: 3% of the surface size)
     tile_size   float         item   Width of one copy of the image in model units.
-                                     0 = the image fits once across u, keeps its proportions (default 0)
+                                     0 = the image fits once across u (meshes: across the
+                                     object's largest size), keeps its proportions (default 0)
     detail      int           item   Mesh vertices along the longest side   (default 300)
+                                     (meshes / SubDs: object size / detail = target edge length)
     blur        float         item   Extra smoothing in image pixels, removes photo noise (default 1)
     gamma       float         item   >1 sharper peaks, <1 flatter, rounder tops   (default 1)
     invert      bool          item   Dark = out instead of light = out
@@ -35,9 +48,10 @@ INPUTS  (right-click each input -> set Access and Type hint)
     offset_u    float         item   Slide the image, in copies (0.5 = half an image)
     offset_v    float         item   Slide the image, in copies
     fade        float         item   Relief fades to 0 over this distance from open edges,
-                                     so it meets the rest of the model cleanly   (default 0)
+                                     so it meets the rest of the model cleanly (surfaces only)
     flip        bool          item   Push to the other side of the surface
     thickness   float         item   >0: closed solid shell this thick behind the surface
+                                     (ignored for meshes that are already closed)
     cap         bool          item   Close the ends of a pillar / tube with flat caps
 
 OUTPUTS
@@ -352,6 +366,138 @@ def relief(P, N, H, depth, rep_u, rep_v, closed_u, closed_v, mode="repeat",
     return P + N * (depth * h)[..., None], h
 
 
+# --- meshes and SubDs: any shape, no UV directions ----------------------------
+
+def weld(V, T, tol):
+    """Merge vertices closer than `tol` (meshes often keep separate copies
+    of a vertex on each side of a sharp edge; displaced apart, they tear).
+    Drops faces that collapse. Returns (V, T)."""
+    key = np.round(V / tol).astype(np.int64)
+    _, first, inv = np.unique(key, axis=0, return_index=True, return_inverse=True)
+    inv = inv.reshape(-1)
+    T = inv[T]
+    ok = (T[:, 0] != T[:, 1]) & (T[:, 1] != T[:, 2]) & (T[:, 0] != T[:, 2])
+    return V[first], T[ok]
+
+
+def triangulate(F):
+    """(m, 4) faces (a triangle repeats its last index) -> (k, 3) triangles."""
+    F = np.asarray(F)
+    tri = F[:, 2] == F[:, 3]
+    a = F[:, [0, 1, 2]]
+    b = F[~tri][:, [0, 2, 3]]
+    return np.concatenate([a, b])
+
+
+def edge_lengths(V, T):
+    E = np.concatenate([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]])
+    return np.linalg.norm(V[E[:, 0]] - V[E[:, 1]], axis=1)
+
+
+def subdivide(V, T, levels):
+    """Split every triangle into 4 at its edge midpoints, `levels` times.
+    Midpoints stay on the flat triangles, so the shape doesn't change."""
+    for _ in range(levels):
+        E = np.concatenate([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]])
+        E.sort(axis=1)
+        uniq, inv = np.unique(E, axis=0, return_inverse=True)
+        inv = inv.reshape(-1)
+        mid = 0.5 * (V[uniq[:, 0]] + V[uniq[:, 1]])
+        m = inv.reshape(3, -1) + len(V)          # midpoint of edge ab, bc, ca
+        a, b, c = T[:, 0], T[:, 1], T[:, 2]
+        ab, bc, ca = m[0], m[1], m[2]
+        T = np.concatenate([np.stack([a, ab, ca], 1), np.stack([ab, b, bc], 1),
+                            np.stack([ca, bc, c], 1), np.stack([ab, bc, ca], 1)])
+        V = np.concatenate([V, mid])
+    return V, T
+
+
+def vertex_normals(V, T):
+    """Area-weighted average of the face normals around each vertex."""
+    fn = np.cross(V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]])
+    N = np.zeros_like(V)
+    for k in range(3):
+        for c in range(3):
+            N[:, c] += np.bincount(T[:, k], fn[:, c], len(V))
+    ln = np.linalg.norm(N, axis=1, keepdims=True)
+    return N / np.maximum(ln, 1e-30)
+
+
+def smooth_normals(T, N, iters):
+    """Average each vertex normal with its neighbours `iters` times. At a
+    sharp edge the direction then turns gradually instead of jumping, so the
+    relief rounds the edge instead of folding into a fin."""
+    if iters <= 0:
+        return N
+    E = np.concatenate([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]])
+    E = np.unique(np.sort(E, axis=1), axis=0)
+    a, b, n = E[:, 0], E[:, 1], len(N)
+    for _ in range(int(iters)):
+        S = N.copy()
+        for c in range(3):                 # bincount: much faster than add.at
+            S[:, c] += np.bincount(a, N[b, c], n) + np.bincount(b, N[a, c], n)
+        N = S / np.maximum(np.linalg.norm(S, axis=1, keepdims=True), 1e-30)
+    return N
+
+
+def signed_volume(V, T):
+    """> 0 for a closed mesh whose faces point outward."""
+    return float(np.einsum("ij,ij->i", V[T[:, 0]],
+                           np.cross(V[T[:, 1]], V[T[:, 2]])).sum() / 6.0)
+
+
+def open_edges(T):
+    """Edges used by only one face, as (a, b) in that face's direction."""
+    E = np.concatenate([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]])
+    S = np.sort(E, axis=1)
+    _, inv, cnt = np.unique(S, axis=0, return_inverse=True, return_counts=True)
+    return E[cnt[inv.reshape(-1)] == 1]
+
+
+def box_heights(H, V, N, tile_w, tile_h, mode="repeat", off_u=0.0, off_v=0.0, sharp=4.0):
+    """Box (triplanar) mapping: the image is projected along X, Y and Z and
+    the three are blended by how much each vertex faces that way. Works on
+    any shape, keeps the real size (`tile_w` x `tile_h` per copy), no seams."""
+    W = np.abs(N) ** sharp
+    W /= np.maximum(W.sum(1, keepdims=True), 1e-30)
+    h = np.zeros(len(V))
+    for axis, (a, b) in enumerate(((1, 2), (0, 2), (0, 1))):   # facing X, Y, Z
+        u = V[:, a] / tile_w + off_u
+        v = V[:, b] / tile_h + off_v
+        h += W[:, axis] * sample(H, u, v, mode)
+    return h
+
+
+def cylinder_coords(V, origin, axis, tile_w, tile_h, mirror=False, off_u=0.0, off_v=0.0):
+    """Cylinder mapping around `axis`: u goes around (a whole number of
+    copies, so it meets itself), v goes along the axis."""
+    axis = axis / np.linalg.norm(axis)
+    ref = np.array([1.0, 0, 0]) if abs(axis[0]) < 0.9 else np.array([0, 1.0, 0])
+    x = np.cross(axis, ref)
+    x /= np.linalg.norm(x)
+    y = np.cross(axis, x)
+    d = V - origin
+    h = d @ axis
+    r = d - h[:, None] * axis
+    ang = np.arctan2(r @ y, r @ x) / (2 * np.pi) % 1.0
+    circ = 2 * np.pi * np.median(np.linalg.norm(r, axis=1))
+    step = 2 if mirror else 1
+    reps = max(step, step * round(circ / tile_w / step))
+    return ang * reps + off_u, h / tile_h + off_v, reps
+
+
+def mesh_shell(V, T, Vd, N, thickness):
+    """Open mesh -> closed slab: a back copy moved `thickness` against the
+    normals, plus side walls along the open edges."""
+    n = len(V)
+    back = V - N * thickness
+    walls = []
+    for a, b in open_edges(T):
+        walls += [[b, a, a + n], [b, a + n, b + n]]
+    T2 = np.concatenate([T, T[:, ::-1] + n] + ([np.array(walls)] if walls else []))
+    return np.concatenate([Vd, back]), T2
+
+
 def mesh_is_closed(V, F):
     """True when every edge is shared by exactly two faces running opposite
     ways (a watertight, consistently oriented mesh)."""
@@ -374,7 +520,7 @@ try:
 except ImportError:
     IN_RHINO = False
 
-VERSION = "v8"             # shown first in `info`, so you can see which script runs
+VERSION = "v9"             # shown first in `info`, so you can see which script runs
 DIAG = {}                  # which fast paths worked, and why not (for `info`)
 MAX_PX = 2048              # bigger images are scaled down (enough for any mesh)
 MAX_VERTS = 1500000
@@ -454,30 +600,43 @@ def _to_geometry(g):
     return g
 
 
-def _surfaces(geos):
-    """Untrimmed surfaces to texture, with a flag for reversed Brep faces."""
-    out, skipped = [], 0
+def _bases(geos, mapping):
+    """Sorts `base` into NURBS surfaces (UV mapping) and objects that go
+    through the mesh path (meshes, SubDs, and Breps when mapping is box or
+    cylinder). Returns (surfaces, mesh_objects, skipped_faces, unsupported)."""
+    srfs, objs, skipped, unsupported = [], [], 0, []
+    to_mesh = mapping in ("box", "cylinder")
     for g in geos or []:
         g = _to_geometry(g)
+        if g is None:
+            continue
         if isinstance(g, rg.Extrusion):
             g = g.ToBrep()
         if isinstance(g, rg.BrepFace):
             g = g.DuplicateFace(False)
-        if isinstance(g, rg.Brep):
+        if isinstance(g, (rg.Mesh, rg.SubD)):
+            objs.append(g)
+        elif isinstance(g, rg.Brep):
+            if to_mesh:
+                objs.append(g)
+                continue
             g = g.DuplicateBrep()
             # Boundary Surfaces / PlanarSrf make a rectangle as a trimmed,
             # oversized plane: shrinking fits it to its edges -> untrimmed
             g.Faces.ShrinkFaces()
             for f in g.Faces:
                 if f.IsSurface:
-                    out.append((f.UnderlyingSurface(), f.OrientationIsReversed))
+                    srfs.append((f.UnderlyingSurface(), f.OrientationIsReversed))
                 else:
                     skipped += 1
         elif isinstance(g, rg.Surface):
-            out.append((g, False))
-        elif g is not None:
-            skipped += 1
-    return out, skipped
+            if to_mesh:
+                objs.append(g.ToBrep())
+            else:
+                srfs.append((g, False))
+        else:
+            unsupported.append(type(g).__name__)
+    return srfs, objs, skipped, unsupported
 
 
 def _default_base():
@@ -567,6 +726,103 @@ def _srf_key(srf):
     return tuple(round(x, 6) for x in
                  [b.Min.X, b.Min.Y, b.Min.Z, b.Max.X, b.Max.Y, b.Max.Z,
                   du.T0, du.T1, dv.T0, dv.T1] + pts)
+
+
+def _from_net(arr, dtype):
+    """A .NET float[] / int[] -> NumPy array, in bulk (one item at a time
+    is very slow across Python.NET)."""
+    import base64
+    import System
+    n = arr.Length
+    size = np.dtype(dtype).itemsize
+    try:
+        buf = System.Array.CreateInstance(System.Byte, n * size)
+        System.Buffer.BlockCopy(arr, 0, buf, 0, n * size)
+        raw = base64.b64decode(str(System.Convert.ToBase64String(buf)))
+        return np.frombuffer(raw, dtype).copy()
+    except Exception:
+        return np.fromiter(arr, dtype, count=n)
+
+
+def _mesh_arrays(m):
+    """Rhino mesh -> vertices (n, 3) and triangles (k, 3)."""
+    V = _from_net(m.Vertices.ToFloatArray(), np.float32).astype(float).reshape(-1, 3)
+    T = _from_net(m.Faces.ToIntArray(True), np.int32).astype(np.int64).reshape(-1, 3)
+    return V, T
+
+
+def _object_key(g):
+    """Changes when the object changes (shape, not just position)."""
+    import zlib
+    b = g.GetBoundingBox(False)
+    key = [type(g).__name__] + [round(x, 6) for x in
+                                (b.Min.X, b.Min.Y, b.Min.Z, b.Max.X, b.Max.Y, b.Max.Z)]
+    if isinstance(g, rg.Mesh):
+        V, T = _mesh_arrays(g)
+        key += [len(V), len(T), zlib.crc32(V.tobytes()), zlib.crc32(T.tobytes())]
+    elif isinstance(g, rg.SubD):
+        pts, v = [], g.Vertices.First
+        while v is not None:
+            p = v.ControlNetPoint
+            pts += [p.X, p.Y, p.Z]
+            v = v.Next
+        key += [g.Faces.Count, len(pts), zlib.crc32(np.array(pts).tobytes())]
+    elif isinstance(g, rg.Brep):
+        pts = []
+        for f in g.Faces:
+            d0, d1 = f.Domain(0), f.Domain(1)
+            p = f.PointAt(d0.ParameterAt(0.37), d1.ParameterAt(0.61))
+            pts += [p.X, p.Y, p.Z]
+        for v in g.Vertices:
+            p = v.Location
+            pts += [p.X, p.Y, p.Z]
+        key += [g.Faces.Count, g.Edges.Count, zlib.crc32(np.array(pts).tobytes())]
+    return tuple(key)
+
+
+MAX_TRIS = 2000000
+
+
+def _object_mesh(g, detail, flip):
+    """Any object -> an even, welded, outward-facing triangle mesh with
+    edges about (size / detail) long, plus vertex normals."""
+    kind = type(g).__name__
+    if isinstance(g, rg.SubD):
+        m = rg.Mesh.CreateFromSubD(g, 1)
+        V, T = _mesh_arrays(m)
+        size = float(np.ptp(V, 0).max())
+        e = float(np.median(edge_lengths(V, T)))
+        d = 1 + max(0, int(math.ceil(math.log(max(e / (size / detail), 1.0), 2))))
+        while d > 1 and len(T) * 4 ** (d - 1) > MAX_TRIS:
+            d -= 1
+        d = min(d, 5)
+        if d > 1:
+            m = rg.Mesh.CreateFromSubD(g, d)
+            V, T = _mesh_arrays(m)
+        kind += " (density {})".format(d)
+    elif isinstance(g, rg.Brep):
+        m = rg.Mesh()
+        for part in rg.Mesh.CreateFromBrep(g, rg.MeshingParameters.QualityRenderMesh) or []:
+            m.Append(part)
+        V, T = _mesh_arrays(m)
+    else:
+        V, T = _mesh_arrays(g)
+    if len(T) == 0:
+        raise ValueError("{} has no faces".format(type(g).__name__))
+    size = float(np.ptp(V, 0).max())
+    V, T = weld(V, T, 1e-6 * size)
+    e = float(np.median(edge_lengths(V, T)))
+    lv = max(0, int(math.ceil(math.log(max(e / (size / detail), 1.0), 2))))
+    while lv > 0 and len(T) * 4 ** lv > MAX_TRIS:
+        lv -= 1
+    V, T = subdivide(V, T, lv)
+    closed = len(open_edges(T)) == 0
+    if closed and signed_volume(V, T) < 0:     # inside-out: face outward
+        T = T[:, ::-1].copy()
+    if flip:
+        T = T[:, ::-1].copy()
+    note = "{}{}".format(kind, ", subdivided x{}".format(4 ** lv) if lv else "")
+    return V, T, vertex_normals(V, T), closed, note
 
 
 def _net_array(net_type, n, data):
@@ -726,10 +982,19 @@ def run_grasshopper():
         return procs[key]
     t_img = time.time()
 
+    mapping = str(_val("mapping", "auto")).strip().lower()
+    if mapping not in ("auto", "uv", "box", "cylinder"):
+        mapping = "auto"
     geos = _val("base", None)
-    surfaces, skipped = _surfaces(geos if isinstance(geos, (list, tuple)) else [geos])
-    if not surfaces:
+    geos = [g for g in (geos if isinstance(geos, (list, tuple)) else [geos]) if g is not None]
+    surfaces, objects, skipped, unsupported = _bases(geos, mapping)
+    if not geos:                           # nothing connected: demo pillar
         surfaces = [(_default_base(), False)]
+    elif not surfaces and not objects:
+        comp.Message = "nothing to texture"
+        return None, None, (VERSION + " | base: nothing this script can texture ({}). Use a "
+                            "Surface, Brep, Mesh or SubD. Trimmed Brep faces need mapping = box.").format(
+            ", ".join(unsupported) or "{} trimmed face(s)".format(skipped))
 
     detail = max(4, int(_val("detail", 300)))
     tile_size = float(_val("tile_size", 0.0))
@@ -801,6 +1066,82 @@ def run_grasshopper():
         notes.append("{}x{} vertices, {:.3g} x {:.3g} copies, depth {:g}".format(
             nu, nv, ru, rv, depth))
 
+    # --- meshes, SubDs (and Breps with mapping box / cylinder) ------------------
+    bases = st.setdefault("mesh_bases", {})
+    nsm = st.setdefault("smoothed_normals", {})
+    used_bases, used_nsm = set(), set()
+    for g in objects:
+        t1 = time.time()
+        bkey = (_object_key(g), detail, flip)
+        if bkey not in bases:              # meshing + subdividing: cached
+            bases[bkey] = _object_mesh(g, detail, flip)
+        used_bases.add(bkey)
+        V, T, N, closed, mnote = bases[bkey]
+        size = float(np.ptp(V, 0).max())
+        spacing = size / detail
+        tile_w = tile_size if tile_size > 0 else size
+        tile_h = tile_w * H.shape[0] / float(H.shape[1])
+        Hs = processed(tile_w / spacing + 1, tile_h / spacing + 1, 1.0, 1.0)
+        t_srf += time.time() - t1
+        t1 = time.time()
+        if mapping == "cylinder":
+            ax = _val("axis", None)
+            if ax is not None and not hasattr(ax, "From"):
+                ax = _to_geometry(ax)              # a curve, or a Rhino object id
+            if ax is not None and hasattr(ax, "PointAtStart"):     # a line curve
+                ax = rg.Line(ax.PointAtStart, ax.PointAtEnd)
+            if ax is not None and hasattr(ax, "From"):
+                org = np.array([ax.From.X, ax.From.Y, ax.From.Z])
+                dirn = np.array([ax.Direction.X, ax.Direction.Y, ax.Direction.Z])
+            else:                          # vertical, through the middle
+                org = 0.5 * (V.min(0) + V.max(0))
+                dirn = np.array([0.0, 0.0, 1.0])
+            tu, tv, reps = cylinder_coords(V, org, dirn, tile_w, tile_h, mirror, off_u, off_v)
+            h = sample(Hs, tu, tv, mode)
+            how = "cylinder mapping, {} copies around".format(reps)
+        else:
+            h = box_heights(Hs, V, N, tile_w, tile_h, mode, off_u, off_v)
+            how = "box mapping"
+        if gamma != 1.0:
+            h = np.clip(h, 0.0, 1.0) ** gamma
+        depth = _val("depth", None)
+        depth = 0.02 * size if depth is None else float(depth)
+        # round sharp edges over about the relief depth (cached per depth)
+        iters = int(min(64, round((abs(depth) / spacing) ** 2)))
+        iters = 0 if iters < 1 else 2 ** int(round(math.log(iters, 2)))   # 1, 2, 4 ... 64
+        nkey = (bkey, iters)
+        if nkey not in nsm:
+            nsm[nkey] = smooth_normals(T, N, iters)
+        used_nsm.add(nkey)
+        N = nsm[nkey]
+        Vd = V + N * (depth * h)[:, None]
+        extra = ""
+        if thickness > 0 and not closed:
+            Vd, T2 = mesh_shell(V, T, Vd, N, thickness)
+        else:
+            T2 = T
+            if thickness > 0:
+                extra = ", already closed: thickness ignored"
+        if fade > 0:
+            extra += ", fade only works on surfaces"
+        F = np.concatenate([T2, T2[:, 2:3]], 1)
+        t_rel += time.time() - t1
+        t1 = time.time()
+        mkey = ("obj", len(Vd), len(F))
+        used_meshes.add(mkey)
+        out_m.append(_to_rhino_mesh(Vd, F, meshes, mkey))
+        t_mesh += time.time() - t1
+        if want_heights:
+            out_h.extend(h.tolist())
+        notes.append("{}: {} vertices, {}, tile {:.4g} x {:.4g}, depth {:g}{}".format(
+            mnote, len(V), how, tile_w, tile_h, depth, extra))
+    for k in list(bases):
+        if k not in used_bases:
+            bases.pop(k)
+    for k in list(nsm):
+        if k not in used_nsm:
+            nsm.pop(k)
+
     for k in list(grids):                  # forget grids of deleted surfaces
         if k not in used_grids:
             grids.pop(k)
@@ -816,7 +1157,9 @@ def run_grasshopper():
     if not want_heights:
         txt += " | heights: connect it to get values"
     if skipped:
-        txt += " | skipped {} trimmed / unsupported face(s)".format(skipped)
+        txt += " | skipped {} trimmed face(s): set mapping = box to texture them".format(skipped)
+    if unsupported:
+        txt += " | can't use: " + ", ".join(unsupported)
     bad = [m for m in out_m if not m.IsValid]
     if bad:
         ok, log = bad[0].IsValidWithLog()
